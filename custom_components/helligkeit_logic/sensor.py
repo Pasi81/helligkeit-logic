@@ -3,6 +3,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from datetime import datetime
 import logging
+import math
 from .const import (
     CONF_NAME,
     CONF_SENSOR1,
@@ -22,11 +23,12 @@ _LOGGER = logging.getLogger(__name__)
 
 def _safe_float(entity):
     if entity is None:
-        return 0.0
+        return None
     try:
-        return float(entity.state)
+        value = float(entity.state)
     except (ValueError, TypeError):
-        return 0.0
+        return None
+    return value if math.isfinite(value) else None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add_entities):
@@ -66,14 +68,14 @@ class HelligkeitLogicSensor(SensorEntity):
         self._attr_native_unit_of_measurement = None
 
         self._state = "Unbekannt"
-        self.calculated_brightness = 0.0
+        self.calculated_brightness = None
         self.status = 99
         self.sonne1_b = 0.0
         self.sonne2_b = 0.0
         self.wolke1_b = 0.0
         self.wolke2_b = 0.0
         self.last_change = datetime.now()
-        self.zustand = 0
+        self.zustand = -1
         self.wechsel_sonne = 0
         self.wechsel_wolken = 0
 
@@ -90,7 +92,9 @@ class HelligkeitLogicSensor(SensorEntity):
             return "mdi:weather-sunny"
         if self.zustand == 1:
             return "mdi:weather-cloudy"
-        return "mdi:weather-night"
+        if self.zustand == 0:
+            return "mdi:weather-night"
+        return "mdi:help-circle-outline"
 
     @property
     def native_value(self):
@@ -124,9 +128,19 @@ class HelligkeitLogicSensor(SensorEntity):
         h1 = _safe_float(h1_state)
         h2 = _safe_float(h2_state)
         elev = _safe_float(elev_state)
-        self.calculated_brightness = round((h1 + h2) / 2.0, 2)
+        self.calculated_brightness = (
+            round((h1 + h2) / 2.0, 2) if h1 is not None and h2 is not None else None
+        )
 
         _LOGGER.debug(f"Sensoren: h1={h1}, h2={h2}, elev={elev}, berechnete_helligkeit={self.calculated_brightness}")
+
+        if h1 is None or h2 is None or elev is None:
+            self.status = 99
+            self.zustand = -1
+            self._state = "Unbekannt"
+            self.wechsel_sonne = 0
+            self.wechsel_wolken = 0
+            return
 
         sonne1 = float(self.cfg[CONF_SONNE1])
         wolke1 = float(self.cfg[CONF_WOLKE1])
@@ -168,15 +182,13 @@ class HelligkeitLogicSensor(SensorEntity):
         self.wolke2_b = wolke2_b
 
         now = datetime.now()
-        diff = (now - self.last_change).total_seconds() / 60.0
         delay_sonne = self._get_delay_minutes(CONF_TIME_SONNE, 3)
         delay_wolke = self._get_delay_minutes(CONF_TIME_WOLKE, 40)
 
         _LOGGER.debug(
-            "Status: %s, zustand: %s, diff_min: %.2f, delay_sonne: %.2f, delay_wolke: %.2f",
+            "Status: %s, zustand: %s, delay_sonne: %.2f, delay_wolke: %.2f",
             status,
             self.zustand,
-            diff,
             delay_sonne,
             delay_wolke,
         )
@@ -188,31 +200,49 @@ class HelligkeitLogicSensor(SensorEntity):
             self.last_change = now
 
         elif status == 1:
-            if self.zustand == 2 and self.wechsel_wolken == 0:
-                self.wechsel_wolken = 1
-                self.wechsel_sonne = 0
-                self.last_change = now
-
-            if self.wechsel_wolken == 1 and diff >= delay_wolke:
+            if self.zustand == 2:
+                if self.wechsel_wolken == 0:
+                    self.wechsel_wolken = 1
+                    self.wechsel_sonne = 0
+                    self.last_change = now
+                diff = (now - self.last_change).total_seconds() / 60.0
+                if diff >= delay_wolke:
+                    self.zustand = 1
+                    self.last_change = now
+                    self.wechsel_wolken = 0
+                    self.wechsel_sonne = 0
+            elif self.zustand in (0, -1):
                 self.zustand = 1
+                self.last_change = now
                 self.wechsel_wolken = 0
                 self.wechsel_sonne = 0
-
-            if self.zustand == 0:
-                self.zustand = 1
+            else:
                 self.wechsel_wolken = 0
                 self.wechsel_sonne = 0
 
         elif status == 2:
-            if self.zustand == 1 and self.wechsel_sonne == 0:
-                self.wechsel_sonne = 1
-                self.wechsel_wolken = 0
-                self.last_change = now
-
-            if (self.wechsel_sonne == 1 and diff >= delay_sonne) or self.zustand == 0:
+            if self.zustand == 1:
+                if self.wechsel_sonne == 0:
+                    self.wechsel_sonne = 1
+                    self.wechsel_wolken = 0
+                    self.last_change = now
+                diff = (now - self.last_change).total_seconds() / 60.0
+                if diff >= delay_sonne:
+                    self.zustand = 2
+                    self.last_change = now
+                    self.wechsel_sonne = 0
+                    self.wechsel_wolken = 0
+            elif self.zustand in (0, -1):
                 self.zustand = 2
+                self.last_change = now
                 self.wechsel_sonne = 0
                 self.wechsel_wolken = 0
+            else:
+                self.wechsel_sonne = 0
+                self.wechsel_wolken = 0
+        else:
+            self.wechsel_sonne = 0
+            self.wechsel_wolken = 0
 
         if self.zustand == 0:
             self._state = "Nacht"
